@@ -3,6 +3,8 @@ Like extract_library.lean, for libraries too big to import in one go (TauCeti: 3
 handles when imported together). Reads one module's .olean at a time instead of building an environment, so it needs no
 handles beyond the current file, but it cannot compute flags (those need the environment). Source lines come from the modules' own
 declaration-range entries: next to out.tsv it writes out.tsv.ranges, `<name>\t<module>\t<first line>-<last line>`.
+Docstrings come from the modules' docstring entries the same way: out.tsv.docs, `<name>\t<module>\t<docstring on one line>`, one
+line per declaration that has one (the input of scripts/build_doc_index.py).
 
     lake env lean --run extract_library_stream.lean out.tsv @modules.txt
 
@@ -35,6 +37,10 @@ def kindOf : ConstantInfo → String
   | .recInfo _ => "r"
   | .quotInfo _ => "q"
 
+/-- A docstring on one line: the output is line-based and tab-separated, and keyword search does not need the layout. -/
+def oneLine (s : String) : String :=
+  s.map fun c => if c == '\n' || c == '\r' || c == '\t' then ' ' else c
+
 unsafe def main (args : List String) : IO UInt32 := do
   let [out, spec] := args | IO.eprintln "usage: extract_library_stream out.tsv @modules.txt"; return 2
   unless spec.startsWith "@" do IO.eprintln "the module list must be given as @file"; return 2
@@ -44,6 +50,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
   let h ← IO.FS.Handle.mk out .write
   let hr ← IO.FS.Handle.mk (out ++ ".ranges") .write
+  let hd ← IO.FS.Handle.mk (out ++ ".docs") .write
   h.putStrLn s!"# lean {Lean.versionString} {Lean.githash}"
   let mut count := 0
   for m in mods do
@@ -67,12 +74,22 @@ unsafe def main (args : List String) : IO UInt32 := do
           for e in es do
             let p : Name × DeclarationRanges := unsafe unsafeCast e
             ranges := ranges.insert p.1 (p.2.range.pos.line, p.2.range.endPos.line)
+    -- docstrings: the entries of Lean's docstring extension (private to Lean, so matched by name), `Name × String`
+    let mut docs : Std.HashMap Name String := {}
+    for part in parts do
+      for (en, es) in part.entries do
+        if privateToUserName en == `Lean.docStringExt then
+          for e in es do
+            let p : Name × String := unsafe unsafeCast e
+            docs := docs.insert p.1 p.2
     for ci in data.constants do
       h.putStrLn s!"{ci.name}\t{joinNames ci.type.getUsedConstants}\t{joinNames (valueDeps ci)}\t{kindOf ci}\t{m}"
       if let some (a, b) := ranges[ci.name]? then hr.putStrLn s!"{ci.name}\t{m}\t{a}-{b}"
+      if let some d := docs[ci.name]? then hd.putStrLn s!"{ci.name}\t{m}\t{oneLine d}"
       count := count + 1
     for r in regions.reverse do r.free
   h.flush
   hr.flush
+  hd.flush
   IO.eprintln s!"wrote {count} constants from {mods.length} modules"
   return 0

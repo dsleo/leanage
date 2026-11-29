@@ -513,7 +513,7 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
 // Dev servers and SPA hosts answer a missing file with index.html and status 200, so HTML counts as missing.
 const isMissing = (response: Response) => response.status === 404 || (response.ok && (response.headers.get('content-type') ?? '').includes('text/html'))
 
-async function fetchStoreFile(baseUrl: string, file: string, signal?: AbortSignal): Promise<Uint8Array> {
+export async function fetchStoreFile(baseUrl: string, file: string, signal?: AbortSignal): Promise<Uint8Array> {
   const gz = await fetch(`${baseUrl}/${file}.gz`, { signal })
   if (gz.ok && !isMissing(gz)) return gunzip(new Uint8Array(await gz.arrayBuffer()))
   if (!isMissing(gz)) throw new Error(`Failed to fetch ${file}.gz: HTTP ${gz.status}`)

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, TheoremGraphClient } from './api'
 import type { Candidate, Declaration, Objective, Policy, TraversalState } from './domain'
+import { interleave, loadDocIndex, type DocIndex } from './docSearch'
 import { Explorer } from './explorer'
 import { loadLocalGraph, type LocalGraph } from './localGraph'
 import { STORE_URL, tagOf } from './libraries'
@@ -73,6 +74,7 @@ function App() {
   const [storeNote, setStoreNote] = useState('')
   const localGraph = useRef<LocalGraph | null>(null)
   const storePromise = useRef<Promise<LocalGraph | null> | null>(null)
+  const docsPromise = useRef<Promise<DocIndex | null> | null>(null)
   const [storeMiss, setStoreMiss] = useState<LocalMatch[] | null>(null)
   const [apiPending, setApiPending] = useState(false)
   const searchController = useRef<AbortController | null>(null)
@@ -107,12 +109,36 @@ function App() {
     return tagOf(module) === 'TauCeti' ? 'TauCeti' : `Mathlib@${graph.meta.mathlib_commit?.slice(0, 7) ?? 'local'}`
   }
 
+  // The docstring index is only fetched for the first query in words; a store without docs.tsv simply has no such search.
+  function ensureDocs(): Promise<DocIndex | null> {
+    if (!docsPromise.current) {
+      docsPromise.current = loadDocIndex(STORE_URL).catch((error) => {
+        debug('docstring index unavailable', { error: formatError(error) })
+        return null
+      })
+    }
+    return docsPromise.current
+  }
+
+  // TheoremGraph indexes Mathlib only: a query in words reaches TauCeti through its docstrings, shown as the statement.
+  async function docCandidates(graph: LocalGraph, text: string): Promise<Candidate[]> {
+    const docs = await ensureDocs()
+    if (!docs) return []
+    return docs.search(text, 5).flatMap((hit) => {
+      const id = graph.id(hit.name)
+      if (id === undefined) return []
+      const module = graph.module(id)
+      return [{ id: hit.name, name: hit.name, slogan: hit.doc, sourceLabel: `${labelFor(graph, module)} · ${module}`, module, score: hit.score, loading: false }]
+    })
+  }
+
   // A Lean name needs no API: the store can offer it directly, and still can when the API is down or does not know the name.
   async function localCandidates(text: string): Promise<Candidate[]> {
-    if (!isLeanNameLike(text)) return []
     const graph = await ensureStore()
     if (!graph) return []
-    return lookupName(graph, text, 5).filter((match) => match.reason !== 'substring' && match.reason !== 'namespace-moved').map((match) => ({ id: match.name, name: match.name, sourceLabel: `${labelFor(graph, match.module)} · ${match.module}`, module: match.module, score: 0, loading: false }))
+    if (!isLeanNameLike(text)) return docCandidates(graph, text)
+    const named = lookupName(graph, text, 5).filter((match) => match.reason !== 'substring' && match.reason !== 'namespace-moved').map((match) => ({ id: match.name, name: match.name, sourceLabel: `${labelFor(graph, match.module)} · ${match.module}`, module: match.module, score: 0, loading: false }))
+    return named.length ? named : docCandidates(graph, text) // a single word that names nothing is a description
   }
 
   const activeStates = Array.from(states.values())
@@ -342,7 +368,7 @@ function App() {
 
   function showMoreCandidates() {
     const next = Math.min(candidates.length, visibleCandidates + 5)
-    const items = candidates.slice(visibleCandidates, next)
+    const items = candidates.slice(visibleCandidates, next).filter((candidate) => UUID.test(candidate.id)) // store results are complete already
     setVisibleCandidates(next)
     if (searchController.current) {
       const controller = searchController.current
@@ -376,10 +402,13 @@ function App() {
     const started = performance.now()
     const local = localCandidates(searchQuery)
     // A Lean name is answered from the local store at once; TheoremGraph results join the list when they arrive.
+    // Docstring matches for a query in words alternate with TheoremGraph's, so both libraries are in the first results.
+    const byName = isLeanNameLike(searchQuery)
+    const merge = (mine: Candidate[], theirs: Candidate[]) => byName ? [...mine, ...theirs] : interleave(theirs, mine)
     const offerLocal = async (): Promise<boolean> => {
       const items = await local
       if (!items.length || serial !== searchSerial.current) return false
-      setCandidates((current) => [...items.filter((item) => !current.some((candidate) => candidate.id === item.id)), ...current])
+      setCandidates((current) => merge([...current.filter((candidate) => !UUID.test(candidate.id)), ...items.filter((item) => !current.some((candidate) => candidate.id === item.id))], current.filter((candidate) => UUID.test(candidate.id))))
       setSearchStatus((status) => status === 'searching' ? 'ready' : status)
       return true
     }
@@ -391,7 +420,7 @@ function App() {
       setApiPending(false)
       debug('semantic search', { count: found.length, elapsedMs: Math.round(performance.now() - started), cache: client.cacheStats() })
       if (!found.length) { if (!await offerLocal()) setSearchStatus('empty'); return }
-      setCandidates((current) => [...current.filter((candidate) => !UUID.test(candidate.id)), ...found])
+      setCandidates((current) => merge(current.filter((candidate) => !UUID.test(candidate.id)), found))
       setSearchStatus('ready')
       window.setTimeout(() => document.getElementById('candidate-title')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30)
       hydrationTail.current = Promise.resolve().then(() => hydrate(isLeanNameQuery(searchQuery) ? found : found.slice(0, 5), controller, serial, isLeanNameQuery(searchQuery) ? searchQuery : undefined))
